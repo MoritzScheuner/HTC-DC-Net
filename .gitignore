@@ -1,0 +1,39 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.dll
+
+# ---- Environment / IDE ----
+.env
+.venv/
+*.swp
+*.swo
+*.idea/
+.vscode/
+
+# ---- Jupyter ----
+.ipynb_checkpoints/
+
+# ---- Data & Artifacts ----
+# prevent large files from being tracked
+data_dir_test/
+checkpoints_test/
+logs_test/
+outputs/
+*.tif
+*.tiff
+*.npz
+*.npy
+*.pth
+*.pth.tar
+*.pt
+
+# ---- OS crap ----
+.DS_Store
+Thumbs.db
+
+# ---- W&B cache ----
+wandb/
