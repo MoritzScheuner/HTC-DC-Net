@@ -5,7 +5,8 @@ import os
 from datetime import datetime
 import time
 from tqdm import tqdm
-
+#python train.py --config configs\configs1.yaml --exp_config configs\htcdc.yaml
+#set "WANDB_MODE=disabled"
 from utils import AverageMeter, UpdatableDict, convert_from_string, data_to_device, load_yaml, \
     fix_seed_for_reproducability, save_config
 from build import get_model_and_optimizer

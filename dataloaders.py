@@ -1,12 +1,15 @@
 import os
 import cv2
+import torch
 import torchvision.transforms as tfs
 import torch.utils.data
 import numpy as np
 from skimage import io
 import pickle
+import inspect
 
 def get_train_val_dataloaders(cfgs):
+    use_vis = cfgs.get("use_vis", False)  # <— NEU: Default False
     batch_size = cfgs.get('batch_size', 8)
     num_workers = cfgs.get('num_workers', 4)
     image_size = cfgs.get('image_size', 256)
@@ -23,6 +26,8 @@ def get_train_val_dataloaders(cfgs):
     data_train = {os.path.basename(data_split_dir): os.path.join(data_split_dir, 'train.txt') for data_split_dir in data_split_dirs}
     data_val = {os.path.basename(data_split_dir): os.path.join(data_split_dir, 'val.txt') for data_split_dir in data_split_dirs}
     image_paths = get_image_list(data_dir, list(data_train.values())+list(data_val.values()), False, use_vis)
+    # Falls get_image_list nur 3 Parameter erwartet:
+    # image_paths = get_image_list(data_dir, list(data_train.values())+list(data_val.values()), False)
     if not os.path.exists(os.path.join(data_dir, 'image_stats.pickle')):
         online_get_image_stats(data_dir, image_paths)
 
@@ -130,8 +135,8 @@ def online_get_ndsm_stats(data_dir, image_paths):
     return mean, std, minh, maxh, count
 
 class GBHDataset(torch.utils.data.Dataset):
-    def __init__(self, data_dir, data_mode, image_size=256, use_mask=False, crop=None, hflip=False, \
-        normalize=True, is_validation=False, overfit=False):
+    def __init__(self, data_dir, data_mode, image_size=256, use_mask=False, crop=None, hflip=False,
+                 normalize=True, is_validation=False, overfit=False, **kwargs):
         super(GBHDataset, self).__init__()
         self.root = data_dir
         self.paths = make_gbh_dataset(data_dir, data_mode, overfit)
@@ -142,6 +147,15 @@ class GBHDataset(torch.utils.data.Dataset):
         self.normalize = normalize
         self.use_mask = use_mask
         self.is_validation = is_validation
+
+        # optionale Flags mit Defaults, damit transform() sicher ist
+        self.rcnn = kwargs.get("rcnn", False)
+        self.multitask = kwargs.get("multitask", False)
+        self.use_vis = kwargs.get("use_vis", False)
+        self.ordinal = kwargs.get("ordinal", False)
+        self.prototype = kwargs.get("prototype", False)
+
+        # Bild-Statistik (Mean/Std) laden
         image_stats_file = os.path.join(data_dir, 'image_stats.pickle')
         self.mean, self.std = torch.load(image_stats_file)
 
@@ -155,33 +169,56 @@ class GBHDataset(torch.utils.data.Dataset):
         zy = cv2.Sobel(ndsm, cv2.CV_32F, 0, 1, ksize=5)
         norm_tile = np.stack((-zx, -zy, np.ones_like(ndsm)))
         n = np.linalg.norm(norm_tile, axis=0)
-        norm_tile /= n
+        norm_tile /= n + 1e-12  # numerische Stabilität
         return norm_tile
 
-    def transform(self, img):
+    def transform(self, img: torch.Tensor) -> torch.Tensor:
+        # img erwartet als Tensor [C,H,W] (float32)
         if self.crop:
             if isinstance(self.crop, int):
                 img = tfs.CenterCrop(self.crop)(img)
             else:
-                assert len(self.crop) == 4, 'Crop size must be an integer for center crop, or a list of 4 integers (y0,x0,h,w)'
+                assert len(self.crop) == 4, 'Crop size must be int (center) oder [y0,x0,h,w]'
+                # torchvision erwartet PIL/Tensor in [C,H,W]; crop(y, x, h, w)
                 img = tfs.functional.crop(img, *self.crop)
+
         if not self.rcnn:
+            # Resize auf quadratisches Trainingsformat
             img = tfs.functional.resize(img, (self.image_size, self.image_size))
+
         if self.hflip:
             img = tfs.functional.hflip(img)
+
         if self.normalize:
+            # self.mean/std müssen Sequenzen in Kanalreihenfolge sein (z.B. 3 Werte)
             img = tfs.functional.normalize(img, self.mean, self.std)
+
         return img
 
     def __getitem__(self, index):
         image_path, ndsm_path, mask_path = self.paths[index]
         file_idx = os.path.basename(image_path).split('_IMG')[0]
-        image = torch.tensor(io.imread(image_path).astype(np.float32).transpose(2, 0, 1))
-        ndsm = np.nan_to_num(np.float32(io.imread(ndsm_path))).clip(0)
-        gt_dict = {"ndsm": torch.tensor(ndsm)[None, :, :]}
-        if self.use_mask:
-            mask = np.float32(io.imread(mask_path)>0)
-            gt_dict.update({"mask": torch.tensor(mask)[None, :, :]})
+
+        # Bild laden -> [H,W,C] float32 -> [C,H,W] Tensor
+        img_np = io.imread(image_path).astype(np.float32)
+        if img_np.ndim == 2:
+            img_np = np.expand_dims(img_np, -1)  # graustufig -> [H,W,1]
+        img_np = np.transpose(img_np, (2, 0, 1))  # -> [C,H,W]
+        image = torch.from_numpy(img_np)
+
+        # nDSM laden und säubern
+        ndsm = io.imread(ndsm_path).astype(np.float32)
+        NODATA = -3.4028234663852886e+38
+        ndsm[~np.isfinite(ndsm)] = 0.0
+        ndsm[ndsm == NODATA] = 0.0
+        ndsm = np.clip(ndsm, 0.0, None)
+        gt_dict = {"ndsm": torch.from_numpy(ndsm)[None, :, :]}  # [1,H,W]
+
+        # optional: Maske
+        if self.use_mask and mask_path is not None and os.path.exists(mask_path):
+            mask = (io.imread(mask_path).astype(np.float32) > 0).astype(np.float32)
+            gt_dict.update({"mask": torch.from_numpy(mask)[None, :, :]})
+
         return file_idx, self.transform(image), gt_dict
 
     def __len__(self):
@@ -223,21 +260,40 @@ def get_image_list(dir, mode, ndsm=False, vis=False):
                     images.append(os.path.join(dir, 'image', line+'_IMG.tif'))
     return images
 
-
-def get_tri_image_loader(data_dir, data_split, is_validation=False, batch_size=8, num_workers=4, \
-    image_size=256, crop=None, normalize=True, use_mask=False, use_normal=False, overfit=False, \
+def get_tri_image_loader(
+    data_dir, data_split, is_validation=False, batch_size=8, num_workers=4,
+    image_size=256, crop=None, normalize=True, use_mask=False, overfit=False,
     rcnn=False, multitask=False, collate_fn=None, ordinal=False, num_classes=1000, sup_mode=None,
-    tasks=[True, False], use_vis=False, extended=False, noise=False, prototype=False, drop_last=False):
-
+    tasks=[True, False], use_vis=False, extended=False, noise=False, prototype=False, drop_last=False
+):
     datasets = []
     dataset_class = GBHDataset
+
+    # tasks-Länge an splits anpassen
     if sup_mode is None:
         sup_mode = [False] * len(data_split)
+    if not isinstance(tasks, (list, tuple)) or len(tasks) != len(data_split):
+        tasks = [True] * len(data_split)
+
+    # Signatur des Dataset-Konstruktors lesen
+    sig = inspect.signature(dataset_class.__init__)
+    allowed = set(sig.parameters.keys())
+
     for ds, sm, task in zip(data_split.values(), sup_mode, tasks):
-        datasets.append(dataset_class(data_dir, ds, image_size=image_size, crop=crop, normalize=normalize, \
-        use_mask=use_mask, use_normal=use_normal, is_validation=is_validation, overfit=overfit, rcnn=rcnn, \
-        multitask=multitask, ordinal=ordinal, num_classes=num_classes, sup_mode=sm, is_h=task, use_vis=use_vis, \
-        noise=noise, prototype=prototype))
+        # alle potentiellen kwargs an einer Stelle sammeln
+        base_kwargs = dict(
+            image_size=image_size, crop=crop, normalize=normalize,
+            use_mask=use_mask,
+            is_validation=is_validation, overfit=overfit,
+            rcnn=rcnn, multitask=multitask, ordinal=ordinal, num_classes=num_classes,
+            sup_mode=sm, is_h=task, use_vis=use_vis,
+            noise=noise, prototype=prototype
+        )
+        # nur erlaubte Parameter durchlassen
+        filtered = {k: v for k, v in base_kwargs.items() if k in allowed}
+
+        datasets.append(dataset_class(data_dir, ds, **filtered))
+
     dataset = torch.utils.data.ConcatDataset(datasets)
     loader = torch.utils.data.DataLoader(
         dataset,
@@ -249,3 +305,5 @@ def get_tri_image_loader(data_dir, data_split, is_validation=False, batch_size=8
         drop_last=drop_last
     )
     return loader
+
+

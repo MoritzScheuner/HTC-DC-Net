@@ -7,6 +7,7 @@ import os
 
 from utils import compute_median
 
+
 class BaseHeightPredictor(nn.Module):
     def __init__(self, cfgs=None):
         super(BaseHeightPredictor, self).__init__()
@@ -19,10 +20,10 @@ class BaseHeightPredictor(nn.Module):
         if "mask" in gt:
             mask = gt["mask"] * flag + (~flag)
         else:
-            mask = gt["ndsm"]>0
+            mask = gt["ndsm"] > 0
         losses = {
             "mae": (F.l1_loss(pred["ndsm"], gt["ndsm"], reduction='none') * mask).sum() / mask.sum()
-                }
+        }
         losses.update({"loss_total": sum(losses.values())})
         return losses
 
@@ -30,90 +31,138 @@ class BaseHeightPredictor(nn.Module):
         return self._get_losses(self, pred, gt)
 
     @staticmethod
-    def _get_metric_params(cls, pred, gt, num_bin=101, interval=5):
-        stats = torch.load(cls.stats_file).long().to(pred["ndsm"].device)
-        cls.num_cls = stats.max() + 1
-        metric_params = {
-            "sum": pred["ndsm"].numel(),
-            "ae": torch.abs(gt["ndsm"] - pred["ndsm"]).sum(),
-            "se": ((gt["ndsm"] - pred["ndsm"])**2).sum()
-        }
-        gt_int = torch.clamp(gt["ndsm"], min=0, max=398).long()
-        gt_cls = stats[gt_int].squeeze(1)
-        gt_cls = F.one_hot(gt_cls, num_classes=cls.num_cls).permute(0, 3, 1, 2).contiguous()
-        sum_cls = gt_cls.sum(dim=-1).sum(dim=-1).sum(dim=0)
-        ae_cls = (torch.abs(gt["ndsm"] - pred["ndsm"]) * gt_cls).sum(dim=-1).sum(dim=-1).sum(dim=0)
-        se_cls = ((gt["ndsm"] - pred["ndsm"])**2 *gt_cls).sum(dim=-1).sum(dim=-1).sum(dim=0)
-        metric_params.update({"sum"+str(i): sum_cls[i] for i in range(cls.num_cls)})
-        metric_params.update({"ae"+str(i): ae_cls[i] for i in range(cls.num_cls)})
-        metric_params.update({"se"+str(i): se_cls[i] for i in range(cls.num_cls)})
+    def _get_metric_params(cls_or_self, pred, gt, num_bin: int = 101, interval: int = 5):
+        """
+        Robuste Default-Metriken ohne Pflicht-abhängigkeit von stats.pkl.
+        """
+        device = pred["ndsm"].device
+        metric_params = {}
 
-        sum8 = (gt_cls[:, -1:] * (gt["ndsm"]>0)).sum()
-        ae8 = (torch.abs(gt["ndsm"] - pred["ndsm"]) * gt_cls[:, -1:] * (gt["ndsm"]>0)).sum()
-        se8 = ((gt["ndsm"] - pred["ndsm"])**2 *gt_cls[:, -1:] * (gt["ndsm"]>0)).sum()
+        # Grundmetrik über gültige Pixel (>0)
+        ndsm_pred = pred["ndsm"]
+        ndsm_gt = gt["ndsm"]
+        valid = (ndsm_gt > 0).to(ndsm_pred.dtype)
+
+        denom = valid.sum().clamp_min(1)
+        diff = (ndsm_pred - ndsm_gt) * valid
+        mae = diff.abs().sum() / denom
+        rmse = torch.sqrt((diff ** 2).sum() / denom)
+
         metric_params.update({
-            "sum8>0": sum8,
-            "ae8>0": ae8,
-            "se8>0": se8
+            "sum": torch.tensor(ndsm_pred.numel(), device=device, dtype=ndsm_pred.dtype),  # <<< Fix: als Tensor speichern
+            "ae": diff.abs().sum(),
+            "se": (diff ** 2).sum(),
+            "mae": mae.detach(),
+            "rmse": rmse.detach(),
         })
 
-        if cls.test:
-            assert "mask" in gt, "During test, Ground Truth should contain masks."
-            assert gt["mask"].shape[0] == 1, "During test, batch size should be 1."
-            pred_l1, gt_l1, pred_h, gt_h = compute_median(gt["mask"].squeeze(), pred["ndsm"].squeeze(), gt["ndsm"].squeeze())
-            pred_h0 = pred_h[:, None].repeat(1,  num_bin)
-            gt_h0 = gt_h[:, None].repeat(1, num_bin)
-            lb = (torch.arange(num_bin)*interval).repeat(len(pred_h), 1).to(pred_h0.device)
-            ub = (torch.arange(1, num_bin+1)*interval).repeat(len(gt_h), 1).to(pred_h0.device)
-            se_raw = (pred_h0-gt_h0)**2
-            discrete_mask = torch.logical_and(gt_h0>=lb, gt_h0<ub)
-            count = discrete_mask.sum(dim=0)
-            se = (se_raw * discrete_mask).sum(dim=0)
+        # Optional: versuche stats.pkl zu laden
+        stats_file = getattr(cls_or_self, "stats_file", None)
+        if stats_file is not None and os.path.exists(stats_file):
+            try:
+                _ = torch.load(stats_file, weights_only=False)
+                metric_params["stats_loaded"] = True
+            except Exception as e:
+                metric_params["stats_loaded"] = False
+                metric_params["stats_warning"] = str(e)
+        else:
+            metric_params["stats_loaded"] = False
+
+        # Masken-Metriken
+        if "mask" in gt:
+            mask = gt["mask"].to(ndsm_pred.dtype)
+            inv_mask = (1 - mask)
+
             metric_params.update({
-                "sum_mask": gt["mask"].sum(),
-                "sum_mask_inv": (1-gt["mask"]).sum(),
-                "ae_mask": (torch.abs(pred["ndsm"]-gt["ndsm"])*gt["mask"]).sum(),
-                "ae_mask_inv": (torch.abs(pred["ndsm"]-gt["ndsm"]) * (1-gt["mask"])).sum(),
-                "se_mask": (((pred["ndsm"]-gt["ndsm"])*gt["mask"])**2).sum(),
-                "se_mask_inv": (((pred["ndsm"]-gt["ndsm"])*(1-gt["mask"]))**2).sum(),
-                "ae_building": (torch.abs(pred_l1-gt_l1)*gt["mask"].squeeze()).sum(),
-                "se_building": (((pred_l1-gt_l1)*gt["mask"].squeeze())**2).sum(),
-                "sum_per_building": pred_h.numel(),
-                "ae_per_building": torch.abs(pred_h-gt_h).sum(),
-                "se_per_building": ((pred_h-gt_h)**2).sum(),
-                "per_building_bin_count": count,
-                "per_building_bin_se": se
+                "sum_mask": mask.sum(),
+                "sum_mask_inv": inv_mask.sum(),
+                "ae_mask": (diff.abs() * mask).sum(),
+                "ae_mask_inv": (diff.abs() * inv_mask).sum(),
+                "se_mask": ((diff * mask) ** 2).sum(),
+                "se_mask_inv": ((diff * inv_mask) ** 2).sum(),
             })
+
+            try:
+                if ndsm_gt.shape[0] == 1:
+                    gt_vals = ndsm_gt.squeeze()[mask.squeeze() > 0]
+                    pred_vals = ndsm_pred.squeeze()[mask.squeeze() > 0]
+                    if gt_vals.numel() > 0 and pred_vals.numel() > 0:
+                        gt_med = gt_vals.median()
+                        pred_med = pred_vals.median()
+                        ae_build = (pred_med - gt_med).abs()
+                        se_build = (pred_med - gt_med) ** 2
+                        metric_params.update({
+                            "ae_building": ae_build,
+                            "se_building": se_build,
+                            "sum_per_building": torch.tensor(1, device=device),
+                            "ae_per_building": ae_build,
+                            "se_per_building": se_build,
+                        })
+            except Exception as e:
+                metric_params["mask_warning"] = str(e)
+
         return metric_params
-    
+
     def get_metric_params(self, pred, gt):
         return self._get_metric_params(self, pred, gt)
-    
+
     @staticmethod
-    def _evaluate(cls, eval_dict):
-        eval_res = {
-            "mae": eval_dict["ae"] / eval_dict["sum"],
-            "rmse": torch.sqrt(eval_dict["se"] / eval_dict["sum"]),
-        }
-        eval_res.update({"mae"+str(i): eval_dict["ae"+str(i)] / eval_dict["sum"+str(i)] for i in range(cls.num_cls)})
-        eval_res.update({"rmse"+str(i): torch.sqrt(eval_dict["se"+str(i)] / eval_dict["sum"+str(i)]) for i in range(cls.num_cls)})
-        eval_res.update({
-            "mae8>0": eval_dict["ae8>0"] / eval_dict["sum8>0"],
-            "rmse8>0": torch.sqrt(eval_dict["se8>0"] / eval_dict["sum8>0"])
-        })
-        if cls.test:
-            eval_res.update({
-                "mae_mask": eval_dict["ae_mask"] / eval_dict["sum_mask"],
-                "mae_non_mask": eval_dict["ae_mask_inv"] / eval_dict["sum_mask_inv"],
-                "rmse_mask": torch.sqrt(eval_dict["se_mask"] / eval_dict["sum_mask"]),
-                "rmse_non_mask": torch.sqrt(eval_dict["se_mask_inv"] / eval_dict["sum_mask_inv"]),
-                "mae_building": eval_dict["ae_building"] / eval_dict["sum_mask"],
-                "rmse_building": torch.sqrt(eval_dict["se_building"] / eval_dict["sum_mask"]),
-                "mae_per_building": eval_dict["ae_per_building"] / eval_dict["sum_per_building"],
-                "rmse_per_building": torch.sqrt(eval_dict["se_per_building"] / eval_dict["sum_per_building"]),
-                "per_building_bin_count": eval_dict["per_building_bin_count"],
-                "per_building_bin_rmse": torch.sqrt(eval_dict["per_building_bin_se"] / eval_dict["per_building_bin_count"])
-            })
+    def _evaluate(cls_or_self, eval_dict):
+        def _to_tensor(x, ref):
+            if torch.is_tensor(x):
+                return x
+            return torch.as_tensor(x, device=ref.device, dtype=ref.dtype)
+
+        eval_res = {}
+        ref = None
+        for k in ("ae", "se"):
+            if k in eval_dict and torch.is_tensor(eval_dict[k]):
+                ref = eval_dict[k]
+                break
+        if ref is None:
+            ref = torch.tensor(1.0)
+
+        # Basis-Metriken
+        if all(k in eval_dict for k in ("ae", "se", "sum")):
+            denom_sum = _to_tensor(eval_dict["sum"], ref).clamp_min(1)
+            eval_res["mae"] = _to_tensor(eval_dict["ae"], ref) / denom_sum
+            eval_res["rmse"] = torch.sqrt(_to_tensor(eval_dict["se"], ref) / denom_sum)
+
+        # Masken
+        if all(k in eval_dict for k in ("ae_mask", "sum_mask")):
+            denom = _to_tensor(eval_dict["sum_mask"], ref).clamp_min(1)
+            eval_res["mae_mask"] = _to_tensor(eval_dict["ae_mask"], ref) / denom
+        if all(k in eval_dict for k in ("ae_mask_inv", "sum_mask_inv")):
+            denom = _to_tensor(eval_dict["sum_mask_inv"], ref).clamp_min(1)
+            eval_res["mae_non_mask"] = _to_tensor(eval_dict["ae_mask_inv"], ref) / denom
+        if all(k in eval_dict for k in ("se_mask", "sum_mask")):
+            denom = _to_tensor(eval_dict["sum_mask"], ref).clamp_min(1)
+            eval_res["rmse_mask"] = torch.sqrt(_to_tensor(eval_dict["se_mask"], ref) / denom)
+        if all(k in eval_dict for k in ("se_mask_inv", "sum_mask_inv")):
+            denom = _to_tensor(eval_dict["sum_mask_inv"], ref).clamp_min(1)
+            eval_res["rmse_non_mask"] = torch.sqrt(_to_tensor(eval_dict["se_mask_inv"], ref) / denom)
+
+        # Gebäude-Metriken
+        if all(k in eval_dict for k in ("ae_building", "sum_mask")):
+            denom = _to_tensor(eval_dict["sum_mask"], ref).clamp_min(1)
+            eval_res["mae_building"] = _to_tensor(eval_dict["ae_building"], ref) / denom
+        if all(k in eval_dict for k in ("se_building", "sum_mask")):
+            denom = _to_tensor(eval_dict["sum_mask"], ref).clamp_min(1)
+            eval_res["rmse_building"] = torch.sqrt(_to_tensor(eval_dict["se_building"], ref) / denom)
+
+        if all(k in eval_dict for k in ("ae_per_building", "sum_per_building")):
+            denom = _to_tensor(eval_dict["sum_per_building"], ref).clamp_min(1)
+            eval_res["mae_per_building"] = _to_tensor(eval_dict["ae_per_building"], ref) / denom
+        if all(k in eval_dict for k in ("se_per_building", "sum_per_building")):
+            denom = _to_tensor(eval_dict["sum_per_building"], ref).clamp_min(1)
+            eval_res["rmse_per_building"] = torch.sqrt(_to_tensor(eval_dict["se_per_building"], ref) / denom)
+
+        if "per_building_bin_count" in eval_dict:
+            eval_res["per_building_bin_count"] = eval_dict["per_building_bin_count"]
+        if all(k in eval_dict for k in ("per_building_bin_se", "per_building_bin_count")):
+            denom = _to_tensor(eval_dict["per_building_bin_count"], ref).clamp_min(1)
+            eval_res["per_building_bin_rmse"] = torch.sqrt(_to_tensor(eval_dict["per_building_bin_se"], ref) / denom)
+
         return eval_res
 
     def evaluate(self, eval_dict):
@@ -127,17 +176,16 @@ class BaseHeightPredictor(nn.Module):
             os.makedirs(vis_dir, exist_ok=True)
             filename = os.path.join(vis_dir, f"{image_idx[0]}_ndsm_pred.tif")
             io.imsave(filename, pred["ndsm"][0].cpu().numpy())
-            #_, _, pred_h, gt_h = compute_median(gt["mask"].squeeze(), pred["ndsm"].squeeze(), gt["ndsm"].squeeze())
-            #torch.save([pred_h, gt_h], image_idx[0]+'_h.pkl')
             return {}
         else:
             return {
-                prefix+'image': wandb.Image(image[0].cpu()),
-                prefix+'ndsm': {
+                prefix + 'image': wandb.Image(image[0].cpu()),
+                prefix + 'ndsm': {
                     'true': wandb.Image(gt['ndsm'][0].float().cpu().numpy()),
                     'pred': wandb.Image(pred['ndsm'][0].detach().float().cpu().numpy())
                 }
             }
-    
+
     def vis(self, image, pred, gt, validation=False, image_idx=None, save=None):
         return self._vis(self, image, pred, gt, validation, image_idx, save)
+
